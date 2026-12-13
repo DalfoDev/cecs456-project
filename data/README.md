@@ -1,7 +1,7 @@
 # Data: FER-2013
 
-`python common.py` downloads it automatically with `kagglehub` (a Kaggle login is normally not needed for public datasets;
-if you get a 401, set up a Kaggle API token).
+Run `python fer_data.py` once from the project folder before opening either notebook. It downloads the dataset with
+`kagglehub` if needed and creates the shared split files in `splits/` (if Kaggle returns a 401, set up a Kaggle API token).
 
 **Manual fallback:** download https://www.kaggle.com/datasets/msambare/fer2013 and unzip into this folder.
 
