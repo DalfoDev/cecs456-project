@@ -1,72 +1,127 @@
-"""Download, split, and load FER-2013 for both model notebooks."""
+"""Download FER-2013 and prepare the shared, audited splits."""
 
+import hashlib
 import shutil
+import struct
+from itertools import combinations
 from pathlib import Path
 
 import pandas as pd
 from PIL import Image
 from sklearn.model_selection import train_test_split
-from torch.utils.data import DataLoader, Dataset
-from torchvision import transforms as T
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 SPLITS = ROOT / "splits"
+SPLIT_NAMES = ("train", "val", "test")
+SPLIT_SEED = 42
+KAGGLE_DATASET = "msambare/fer2013/versions/1"
 
 
 def download_data():
     """Fetch FER-2013 with kagglehub and copy train/ and test/ into data/."""
     import kagglehub
-    src = Path(kagglehub.dataset_download("msambare/fer2013"))
-    root = next(p.parent for p in src.rglob("train") if p.is_dir())
-    for split in ["train", "test"]:
+
+    src = Path(kagglehub.dataset_download(KAGGLE_DATASET))
+    root = next(
+        (path.parent for path in src.rglob("train")
+         if path.is_dir() and (path.parent / "test").is_dir()),
+        None,
+    )
+    if root is None:
+        raise FileNotFoundError(f"No FER-2013 train/ and test/ folders found under {src}.")
+    for split in ("train", "test"):
         shutil.copytree(root / split, DATA / split, dirs_exist_ok=True)
 
 
-def make_splits(seed=42, val=0.15):
-    """Official FER-2013 data/test is the test set. A stratified `val` fraction of
-    data/train becomes validation. Writes splits/{train,val,test}.csv (paths relative to repo root)."""
-    def scan(split):
-        rows = [
-            (image.relative_to(ROOT).as_posix(), folder.name)
-            for folder in sorted((DATA / split).iterdir())
-            if folder.is_dir()
-            for image in sorted(folder.iterdir())
-            if image.suffix.lower() in {".jpg", ".jpeg", ".png"}
-        ]
-        return pd.DataFrame(rows, columns=["path", "label"])
-    train_all = scan("train")
-    tr, va = train_test_split(train_all, test_size=val, stratify=train_all.label, random_state=seed)
+def image_hash(path):
+    """Hash decoded grayscale pixels and dimensions, independent of file metadata."""
+    with Image.open(path) as image:
+        gray = image.convert("L")
+        return hashlib.sha256(struct.pack(">II", *gray.size) + gray.tobytes()).hexdigest()
+
+
+def scan(split):
+    rows = [
+        (image.relative_to(ROOT).as_posix(), folder.name, image_hash(image))
+        for folder in sorted((DATA / split).iterdir())
+        if folder.is_dir()
+        for image in sorted(folder.iterdir())
+        if image.suffix.lower() in {".jpg", ".jpeg", ".png"}
+    ]
+    if not rows:
+        raise ValueError(f"No images found in {DATA / split}")
+    return pd.DataFrame(rows, columns=["path", "label", "sha256"])
+
+
+def duplicate_counts(splits):
+    hashes = {name: set(frame["sha256"]) for name, frame in splits.items()}
+    return {
+        f"{left}/{right}": len(hashes[left] & hashes[right])
+        for left, right in combinations(SPLIT_NAMES, 2)
+    }
+
+
+def verify_splits(splits):
+    overlaps = duplicate_counts(splits)
+    if any(overlaps.values()):
+        raise ValueError(f"Cross-split duplicate hashes: {overlaps}. Rerun python fer_data.py.")
+    return overlaps
+
+
+def class_counts(splits):
+    return pd.DataFrame(
+        {name: frame["label"].value_counts() for name, frame in splits.items()}
+    ).fillna(0).astype(int).sort_index()
+
+
+def make_splits(seed=SPLIT_SEED, val=0.15):
+    """Keep the official test set and stratify the cleaned training pool."""
+    train_pool = scan("train")
+    test = scan("test")
+    in_test = train_pool["sha256"].isin(test["sha256"])
+    print(
+        f"Official train/test overlap: {train_pool.loc[in_test, 'sha256'].nunique()} "
+        f"shared hashes. Removed {in_test.sum()} matching images from the training pool."
+    )
+    train_pool = train_pool.loc[~in_test]
+    label_counts = train_pool.groupby("sha256")["label"].transform("nunique")
+    consistent = train_pool.loc[label_counts == 1]
+    unique = consistent.drop_duplicates("sha256")
+    print(
+        f"Removed {(label_counts > 1).sum()} training images with conflicting labels "
+        f"and {len(consistent) - len(unique)} redundant training copies."
+    )
+    train, val_frame = train_test_split(
+        unique, test_size=val, stratify=unique["label"], random_state=seed
+    )
+    splits = {"train": train, "val": val_frame, "test": test}
+    print("Cross-split duplicate hashes:", verify_splits(splits))
+    counts = class_counts(splits)
+    if (counts["train"] == 0).any():
+        raise ValueError("Every class in the split manifests must be represented in training.")
     SPLITS.mkdir(exist_ok=True)
-    for name, d in [("train", tr), ("val", va), ("test", scan("test"))]:
-        d.to_csv(SPLITS / f"{name}.csv", index=False)
-        print(f"{name}: {len(d)}\n{d.label.value_counts().to_string()}\n")
+    for name, frame in splits.items():
+        frame.to_csv(SPLITS / f"{name}.csv", index=False)
+    print(counts.to_string())
+    print(f"Total images: {counts.sum().to_dict()}")
 
 
-class ImageCSV(Dataset):
-    def __init__(self, split, class_to_idx, tf):
-        self.df, self.c2i, self.tf = pd.read_csv(SPLITS / f"{split}.csv"), class_to_idx, tf
+def read_splits():
+    splits = {}
+    for name in SPLIT_NAMES:
+        path = SPLITS / f"{name}.csv"
+        if not path.is_file():
+            raise FileNotFoundError(f"{path} is missing. Run python fer_data.py.")
+        frame = pd.read_csv(path, dtype={"sha256": str})
+        if "sha256" not in frame or not frame["sha256"].str.fullmatch(
+            r"[0-9a-f]{64}", na=False
+        ).all():
+            raise ValueError(f"{path} needs audited hashes. Run python fer_data.py.")
+        splits[name] = frame
+    verify_splits(splits)
+    return splits
 
-    def __len__(self):
-        return len(self.df)
-
-    def __getitem__(self, i):
-        row = self.df.iloc[i]
-        with Image.open(ROOT / row.path) as image:
-            return self.tf(image.convert("RGB")), self.c2i[row.label]
-
-
-def loaders(size=224, mean=(0.5,) * 3, std=(0.5,) * 3, bs=32):
-    """Returns (train, val, test DataLoaders, class names)."""
-    classes = sorted(pd.read_csv(SPLITS / "train.csv").label.unique())
-    c2i = {c: i for i, c in enumerate(classes)}
-    norm = [T.ToTensor(), T.Normalize(mean, std)]
-    train_tf = T.Compose([T.Resize((size, size)), T.RandomHorizontalFlip(), T.RandomRotation(10), *norm])  # edit augmentation here
-    eval_tf = T.Compose([T.Resize((size, size)), *norm])
-    train_dl = DataLoader(ImageCSV("train", c2i, train_tf), bs, shuffle=True)
-    val_dl = DataLoader(ImageCSV("val", c2i, eval_tf), bs)
-    test_dl = DataLoader(ImageCSV("test", c2i, eval_tf), bs)
-    return train_dl, val_dl, test_dl, classes
 
 if __name__ == "__main__":
     if not (DATA / "train").is_dir() or not (DATA / "test").is_dir():
