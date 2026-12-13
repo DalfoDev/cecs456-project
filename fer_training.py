@@ -37,6 +37,11 @@ class TrainingStage:
     learning_rate: float
     optimizer: type[torch.optim.Optimizer]
     head_only: bool = False
+    weight_decay: float = 0.0
+    label_smoothing: float = 0.0
+    max_grad_norm: float | None = None
+    lr_patience: int | None = None
+    patience: int | None = None
 
 
 def seed_all(seed):
@@ -91,7 +96,7 @@ def macro_f1(y, predictions, n_classes):
     return f1_score(y, predictions, labels=range(n_classes), average="macro", zero_division=0)
 
 
-def run_epoch(model, loader, loss_fn, optimizer=None, head_only=False):
+def run_epoch(model, loader, loss_fn, optimizer=None, head_only=False, max_grad_norm=None):
     training = optimizer is not None
     model.train(training and not head_only)
     if training and head_only:
@@ -108,6 +113,8 @@ def run_epoch(model, loader, loss_fn, optimizer=None, head_only=False):
             denominator = loss_fn.weight[y].sum() if loss_fn.weight is not None else len(y)
             if training:
                 (loss / denominator).backward()
+                if max_grad_norm is not None:
+                    nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
                 optimizer.step()
             loss_total += loss.item()
             loss_denominator += float(denominator)
@@ -117,11 +124,13 @@ def run_epoch(model, loader, loss_fn, optimizer=None, head_only=False):
 
 
 def fit(model, train_dl, val_dl, weights, stages):
-    train_loss = nn.CrossEntropyLoss(weight=weights, reduction="sum")
     eval_loss = nn.CrossEntropyLoss(reduction="sum")
     history = []
     best_f1, best_state = -1, None
     for stage in stages:
+        train_loss = nn.CrossEntropyLoss(
+            weight=weights, label_smoothing=stage.label_smoothing, reduction="sum"
+        )
         head_only = stage.head_only
         model.requires_grad_(not head_only)
         if head_only:
@@ -129,20 +138,39 @@ def fit(model, train_dl, val_dl, weights, stages):
         optimizer = stage.optimizer(
             filter(lambda parameter: parameter.requires_grad, model.parameters()),
             lr=stage.learning_rate,
+            weight_decay=stage.weight_decay,
         )
+        scheduler = (
+            torch.optim.lr_scheduler.ReduceLROnPlateau(
+                optimizer, mode="max", factor=0.5, patience=stage.lr_patience
+            )
+            if stage.lr_patience is not None
+            else None
+        )
+        stale_epochs = 0
         for epoch in range(1, stage.epochs + 1):
-            tl, ty, tp = run_epoch(model, train_dl, train_loss, optimizer, head_only)
+            tl, ty, tp = run_epoch(
+                model, train_dl, train_loss, optimizer, head_only, stage.max_grad_norm
+            )
             vl, vy, vp = run_epoch(model, val_dl, eval_loss)
             ta, va = accuracy_score(ty, tp), accuracy_score(vy, vp)
             vf = macro_f1(vy, vp, len(weights))
             history.append(dict(train_loss=tl, val_loss=vl, train_acc=ta, val_acc=va, val_f1=vf))
+            if scheduler is not None:
+                scheduler.step(vf)
             if vf > best_f1:
                 best_f1, best_state = vf, copy.deepcopy(model.state_dict())
+                stale_epochs = 0
+            else:
+                stale_epochs += 1
             stage_name = "head only" if head_only else "all layers"
             print(
                 f"{stage_name}, epoch {epoch}/{stage.epochs}  train_acc {ta:.3f}  "
                 f"val_acc {va:.3f}  val_macro_f1 {vf:.3f}"
             )
+            if stage.patience is not None and stale_epochs >= stage.patience:
+                print(f"Early stopping: no validation macro-F1 gain for {stage.patience} epochs.")
+                break
         model.load_state_dict(best_state)
     return history
 

@@ -34,7 +34,7 @@ Both models receive the same 112 × 112 bilinear resize, with grayscale intensit
 
 Both models use inverse-frequency weighted cross-entropy in training. Each class receives a weight of `N / (K * n_c)`, with `N` training images, `K` classes, and `n_c` training images in that class. This gives rare classes such as disgust more influence. Validation and test use their natural class frequencies and unweighted evaluation.
 
-Each notebook specifies its own training settings and uses the shared training and evaluation functions in `fer_training.py`. Each model starts fresh at seeds 42, 43, and 44. For each run, the checkpoint with the highest validation macro-F1 is evaluated on the test split.
+Each notebook specifies its own training settings and uses the shared training and evaluation functions in `fer_training.py`. A `TrainingStage` can also set weight decay, label smoothing, gradient clipping, learning-rate reduction on validation macro-F1, and early stopping; all are off by default. Each model starts fresh at seeds 42, 43, and 44. For each run, the checkpoint with the highest validation macro-F1 is evaluated on the test split.
 
 Each model writes test accuracy, macro-F1, a per-class report, a confusion matrix, learning curves, and misclassified examples to `results/`. The per-model `*_seed_metrics.csv` and `*_summary.csv` report individual runs and the mean and sample standard deviation across seeds.
 
