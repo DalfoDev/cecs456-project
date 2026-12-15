@@ -278,9 +278,6 @@ def run_experiment(name, build_model, stages, batch_size, save_model=False):
         model = build_model(len(classes)).to(DEVICE)
         history = fit(model, train_dl, val_dl, weights, stages)
         # fit() leaves the best validation macro-F1 weights loaded in the model.
-        weights_path = results_dir / f"{name}_seed{seed}.pt"
-        torch.save({k: v.cpu() for k, v in model.state_dict().items()}, weights_path)
-        print(f"Saved best weights to {weights_path}")
         if save_model:
             save_weights(model, classes, results_dir / f"{name}_seed{seed}.pt")
         metrics = evaluate(model, test_dl, classes, history, f"{name}_seed{seed}", results_dir)
