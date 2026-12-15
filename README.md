@@ -39,7 +39,9 @@ Results are saved to `results/`:
 
 - Test accuracy and macro-F1
 - Per-class report and confusion matrix
-- Learning curves and misclassified examples
+- Learning curves, misclassified examples (`*_errors.png`), and correctly classified examples, one per class (`*_correct.png`)
+- `custom_cnn_seed<N>.pt`: trained CNN weights per seed (reload with `fer_training.load_model`)
+- `*_seed<N>.pt`: the best-validation-macro-F1 weights for each run (load with `model.load_state_dict(torch.load(path))`)
 - `*_seed_metrics.csv` (individual runs) and `*_summary.csv` (mean and standard deviation across seeds)
 
 ## Quick check

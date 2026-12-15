@@ -175,6 +175,19 @@ def fit(model, train_dl, val_dl, weights, stages):
     return history
 
 
+def save_examples(test_dl, classes, y, p, indices, path):
+    """Save a 2x4 grid of test images titled with their true and predicted labels."""
+    fig, axes = plt.subplots(2, 4, figsize=(12, 6))
+    for ax in axes.flat:
+        ax.axis("off")
+    for ax, index in zip(axes.flat, indices):
+        with Image.open(ROOT / test_dl.dataset.df.path.iloc[index]) as image:
+            ax.imshow(image.convert("L"), cmap="gray", vmin=0, vmax=255)
+        ax.set_title(f"true: {classes[y[index]]}\npred: {classes[p[index]]}", fontsize=9)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
 @torch.no_grad()
 def evaluate(model, test_dl, classes, history, name, results_dir):
     _, y, p = run_epoch(model, test_dl, nn.CrossEntropyLoss(reduction="sum"))
@@ -213,19 +226,32 @@ def evaluate(model, test_dl, classes, history, name, results_dir):
     plt.close(fig)
 
     wrong = np.flatnonzero(y != p)[:8]
-    fig, axes = plt.subplots(2, 4, figsize=(12, 6))
-    for ax in axes.flat:
-        ax.axis("off")
-    for ax, index in zip(axes.flat, wrong):
-        with Image.open(ROOT / test_dl.dataset.df.path.iloc[index]) as image:
-            ax.imshow(image.convert("L"), cmap="gray", vmin=0, vmax=255)
-        ax.set_title(f"true: {classes[y[index]]}\npred: {classes[p[index]]}", fontsize=9)
-    fig.savefig(results_dir / f"{name}_errors.png", dpi=150)
-    plt.close(fig)
+    save_examples(test_dl, classes, y, p, wrong, results_dir / f"{name}_errors.png")
+
+    # One correct example per class (first found), so every emotion is represented.
+    right = np.flatnonzero(y == p)
+    _, first = np.unique(y[right], return_index=True)
+    right = right[np.sort(first)][:8]
+    save_examples(test_dl, classes, y, p, right, results_dir / f"{name}_correct.png")
     return metrics
 
 
-def run_experiment(name, build_model, stages, batch_size):
+def save_weights(model, classes, path):
+    """Save the (best-checkpoint) weights and class order so training never has to be repeated."""
+    state = {key: value.cpu() for key, value in model.state_dict().items()}
+    torch.save({"state_dict": state, "classes": list(classes)}, path)
+    print(f"Saved weights to {path}")
+
+
+def load_model(build_model, path):
+    """Rebuild a model from `save_weights` output. Returns (model in eval mode, classes)."""
+    checkpoint = torch.load(path, map_location=DEVICE)
+    model = build_model(len(checkpoint["classes"])).to(DEVICE)
+    model.load_state_dict(checkpoint["state_dict"])
+    return model.eval(), checkpoint["classes"]
+
+
+def run_experiment(name, build_model, stages, batch_size, save_model=False):
     splits = read_splits()
     seeds = RUN_SEEDS
     results_dir = RESULTS
@@ -251,6 +277,12 @@ def run_experiment(name, build_model, stages, batch_size):
         train_dl, val_dl, test_dl = loaders(splits, classes, batch_size, seed)
         model = build_model(len(classes)).to(DEVICE)
         history = fit(model, train_dl, val_dl, weights, stages)
+        # fit() leaves the best validation macro-F1 weights loaded in the model.
+        weights_path = results_dir / f"{name}_seed{seed}.pt"
+        torch.save({k: v.cpu() for k, v in model.state_dict().items()}, weights_path)
+        print(f"Saved best weights to {weights_path}")
+        if save_model:
+            save_weights(model, classes, results_dir / f"{name}_seed{seed}.pt")
         metrics = evaluate(model, test_dl, classes, history, f"{name}_seed{seed}", results_dir)
         rows.append({"seed": seed, **metrics})
 
